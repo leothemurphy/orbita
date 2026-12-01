@@ -35,8 +35,8 @@ esac
 if ! python3 -c 'import PySide6.QtQuick, PySide6.QtQuickControls2' 2>/dev/null; then
   echo "A instalar o PySide6 pelo pip (a distribuição não o tem completo)…"
   command -v pip3 >/dev/null || instalar_pacotes python3-pip python-pip
-  $S python3 -m pip install -q --break-system-packages PySide6 dbus-python 2>/dev/null \
-    || $S python3 -m pip install -q PySide6 dbus-python
+  $S python3 -m pip install -q --break-system-packages PySide6 2>/dev/null \
+    || $S python3 -m pip install -q PySide6
 fi
 
 echo "A copiar os ficheiros…"
