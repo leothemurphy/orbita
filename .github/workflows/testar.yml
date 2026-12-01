@@ -1,0 +1,32 @@
+# Instala o Órbita em 5 distribuições e verifica que fica tudo no sítio e que o Python encontra o que precisa.
+name: Testar nas distribuições
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  testar:
+    strategy:
+      fail-fast: false
+      matrix:
+        imagem: ["debian:trixie", "ubuntu:24.04", "fedora:latest", "archlinux:latest", "opensuse/tumbleweed:latest"]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.imagem }}
+    steps:
+      - name: Preparar
+        run: |
+          if command -v apt-get >/dev/null; then apt-get update -q && apt-get install -y -q git ca-certificates; fi
+          if command -v dnf >/dev/null; then dnf install -y -q git; fi
+          if command -v pacman >/dev/null; then pacman -Syu --noconfirm git; fi
+          if command -v zypper >/dev/null; then zypper -n install git tar gzip; fi
+      - uses: actions/checkout@v4
+      - name: Instalar
+        run: bash instalar.sh
+      - name: Verificar
+        run: |
+          while read -r f; do [ -e "/$f" ] || { echo "FALTA /$f"; exit 1; }; done < ficheiros.txt
+          python3 -c 'import PySide6.QtQuick, PySide6.QtQuickControls2'
+          for f in $(grep '\.py$' ficheiros.txt); do python3 -m py_compile "/$f"; done
+          echo "tudo certo"
+      - name: Desinstalar
+        run: bash desinstalar.sh

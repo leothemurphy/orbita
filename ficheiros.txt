@@ -1,0 +1,16 @@
+usr/bin/carinaeos-orbita
+usr/local/bin/carinae-instalar
+usr/local/libexec/carinaeos/instalar-deb
+usr/local/share/icons/hicolor/128x128/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/16x16/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/22x22/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/24x24/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/256x256/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/32x32/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/48x48/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/64x64/apps/carinaeos-orbita.png
+usr/local/share/icons/hicolor/scalable/apps/carinaeos-orbita.svg
+usr/share/applications/carinaeos-orbita.desktop
+usr/share/carinaeos/orbita/Main.qml
+usr/share/carinaeos/orbita/catalogo.py
+usr/share/carinaeos/orbita/orbita.py

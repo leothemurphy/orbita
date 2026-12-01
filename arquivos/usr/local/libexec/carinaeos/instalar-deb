@@ -1,0 +1,193 @@
+#!/usr/bin/python3 -I
+# CarinaeOS — parte de administrador do instalador de .deb. Só corre pelo pkexec (pede a senha).
+# Regras de segurança:
+#   * o .deb é copiado para uma pasta só do administrador ANTES de qualquer verificação
+#     (assim ninguém o pode trocar entre a verificação e a instalação);
+#   * só .deb verdadeiros, da arquitetura deste PC, com menos de 4 GB;
+#   * recusa pacotes essenciais do sistema (libc, systemd, apt, sudo...) e pacotes que,
+#     para entrar, obrigariam a REMOVER outros programas;
+#   * fica tudo registado em /var/log/carinaeos-instalar.log.
+# Escreve no fim uma linha "RESULTADO {json}".
+import json, os, shutil, stat, subprocess, sys, tempfile, time
+
+LOG = '/var/log/carinaeos-instalar.log'
+CACHE = '/var/cache/carinaeos-instalar'
+PROTEGIDOS = {'libc6', 'libc-bin', 'systemd', 'systemd-sysv', 'apt', 'dpkg', 'sudo', 'polkitd', 'pkexec',
+              'base-files', 'base-passwd', 'bash', 'coreutils', 'login', 'passwd', 'util-linux', 'linux-base',
+              'init', 'init-system-helpers', 'grub-common', 'grub-pc', 'grub-efi-amd64', 'openssh-server',
+              'debian-archive-keyring', 'gpgv', 'sddm', 'dbus', 'libpam-modules', 'libpam-runtime'}
+LIMITE = 4 * 1024 ** 3
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'DEBIAN_FRONTEND': 'noninteractive'}
+
+
+def log(msg):
+    try:
+        with open(LOG, 'a', encoding='utf-8') as f:
+            f.write('%s [uid %s] %s\n' % (time.strftime('%F %T'), os.environ.get('PKEXEC_UID', '?'), msg))
+    except OSError:
+        pass
+
+
+def fim(ok, **k):
+    k['ok'] = ok
+    log(('OK ' if ok else 'RECUSADO ') + json.dumps(k, ensure_ascii=False))
+    print('RESULTADO ' + json.dumps(k, ensure_ascii=False), flush=True)
+    sys.exit(0 if ok else 1)
+
+
+def correr(cmd, **kw):
+    return subprocess.run(cmd, env=ENV, capture_output=True, text=True, **kw)
+
+
+def bibliotecas(pacotes):
+    """Só bibliotecas ('lib…', 'zlib1g') dos repositórios configurados; nada que remova outros pacotes."""
+    import re
+    if len(pacotes) > 30 or not all(re.fullmatch(r'(lib[a-z0-9][a-z0-9.+-]*|zlib1g)', p) for p in pacotes):
+        fim(False, erro='Pedido de pacotes inválido.')
+    if any(p in PROTEGIDOS for p in pacotes):
+        fim(False, erro='Pedido mexe em partes essenciais.')
+    r = correr(['apt-get', '-s', '-q', 'install', '--no-install-recommends'] + pacotes, timeout=600)
+    if r.returncode != 0:
+        fim(False, erro='Essas peças não estão disponíveis nos repositórios.', detalhe=r.stderr[-600:])
+    linhas = r.stdout.splitlines()
+    if any(l.startswith('Remv ') for l in linhas):
+        fim(False, erro='Trazer essas peças obrigaria a remover programas. Por segurança não o faço.')
+    mexe = [l.split()[1] for l in linhas if l.startswith('Inst ')]
+    if any(p in PROTEGIDOS for p in mexe):
+        fim(False, erro='Trazer essas peças mexeria em partes essenciais. Por segurança não o faço.')
+    log('bibliotecas: %s' % ' '.join(pacotes))
+    r = correr(['apt-get', 'install', '-y', '-q', '--no-install-recommends'] + pacotes, timeout=1800)
+    if r.returncode != 0:
+        fim(False, erro='Não consegui instalar as peças (veja %s).' % LOG)
+    fim(True, pacotes=pacotes)
+
+
+def _nome_valido(p):
+    import re
+    return bool(re.fullmatch(r'[a-z0-9][a-z0-9+.-]{1,100}', p or ''))
+
+
+def do_repositorio(pacote):
+    """Um programa dos repositórios configurados (a Órbita): nunca remove nada para entrar."""
+    if not _nome_valido(pacote) or pacote in PROTEGIDOS:
+        fim(False, pacote=pacote, erro='Pedido de pacote inválido.')
+    pol = correr(['apt-cache', 'policy', pacote]).stdout
+    if 'Candidate:' not in pol or 'Candidate: (none)' in pol:
+        fim(False, pacote=pacote, erro='Este programa não está nos repositórios deste sistema.')
+    r = correr(['apt-get', '-s', '-q', 'install', pacote], timeout=600)
+    if r.returncode != 0:
+        fim(False, pacote=pacote, erro='Faltam dependências que não estão disponíveis.', detalhe=r.stderr[-600:])
+    rem = [l.split()[1] for l in r.stdout.splitlines() if l.startswith('Remv ')]
+    if rem:
+        fim(False, pacote=pacote, erro='Para instalar isto seria preciso remover: %s. Por segurança não o instalo.' % ', '.join(rem[:8]))
+    log('repositório: a instalar %s' % pacote)
+    r = correr(['apt-get', 'install', '-y', '-q', '-o', 'Dpkg::Options::=--force-confdef',
+                '-o', 'Dpkg::Options::=--force-confold', pacote], timeout=3600)
+    if r.returncode != 0:
+        fim(False, pacote=pacote, erro='A instalação falhou (veja %s).' % LOG)
+    lista = correr(['dpkg', '-L', pacote]).stdout.splitlines()
+    apps = [p for p in lista if p.startswith('/usr/share/applications/') and p.endswith('.desktop')]
+    fim(True, pacote=pacote, apps=apps)
+
+
+def remover(pacote):
+    """Tira um programa — só se sair SÓ ele (nunca arrasta outros programas consigo)."""
+    if not _nome_valido(pacote) or pacote in PROTEGIDOS:
+        fim(False, pacote=pacote, erro='Pedido de pacote inválido.')
+    st = correr(['dpkg-query', '-W', '-f=${Status} ${Essential} ${Priority}', pacote]).stdout
+    if 'install ok installed' not in st:
+        fim(False, pacote=pacote, erro='Este programa não está instalado.')
+    if ' yes ' in st + ' ' or 'required' in st or 'important' in st:
+        fim(False, pacote=pacote, erro='Este pacote é essencial ao sistema. Não o removo.')
+    r = correr(['apt-get', '-s', '-q', 'remove', pacote], timeout=600)
+    rem = [l.split()[1] for l in r.stdout.splitlines() if l.startswith('Remv ')]
+    outros = [p for p in rem if p != pacote]
+    if r.returncode != 0 or outros:
+        fim(False, pacote=pacote, erro='Remover isto levaria também: %s. Por segurança não o faço.' % ', '.join(outros[:8]))
+    log('a remover %s' % pacote)
+    r = correr(['apt-get', 'remove', '-y', '-q', pacote], timeout=1800)
+    if r.returncode != 0:
+        fim(False, pacote=pacote, erro='Não consegui remover (veja %s).' % LOG)
+    fim(True, pacote=pacote)
+
+
+def main():
+    if os.geteuid() != 0 or 'PKEXEC_UID' not in os.environ:
+        fim(False, erro='Isto só corre através do pkexec.')
+    if len(sys.argv) >= 3 and sys.argv[1] == '--bibliotecas':
+        bibliotecas(sys.argv[2:])
+    if len(sys.argv) == 3 and sys.argv[1] == '--repo':
+        do_repositorio(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] == '--remover':
+        remover(sys.argv[2])
+    if len(sys.argv) != 2:
+        fim(False, erro='Uso: instalar-deb FICHEIRO.deb  |  instalar-deb --bibliotecas PACOTE...')
+    origem = sys.argv[1]
+    # 1) abrir sem seguir ligações e copiar já para uma pasta só nossa
+    try:
+        fd = os.open(origem, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        fim(False, erro='Não consegui abrir o ficheiro: %s' % e.strerror)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        fim(False, erro='Não é um ficheiro normal.')
+    if st.st_size > LIMITE:
+        fim(False, erro='O ficheiro é grande demais (mais de 4 GB).')
+    os.makedirs(CACHE, mode=0o700, exist_ok=True)
+    os.chmod(CACHE, 0o700)
+    pasta = tempfile.mkdtemp(dir=CACHE)
+    deb = os.path.join(pasta, 'pacote.deb')
+    try:
+        with os.fdopen(fd, 'rb') as src, open(deb, 'wb') as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        os.chmod(deb, 0o644)
+        cabeca = open(deb, 'rb').read(21)
+        if not cabeca.startswith(b'!<arch>\ndebian-binary'):
+            fim(False, erro='Não é um pacote .deb válido.')
+        # 2) o que é
+        r = correr(['dpkg-deb', '--field', deb, 'Package', 'Version', 'Architecture', 'Essential', 'Priority'])
+        if r.returncode != 0:
+            fim(False, erro='O pacote está danificado.')
+        campos = {}
+        for linha in r.stdout.splitlines():
+            if ':' in linha:
+                a, b = linha.split(':', 1); campos[a.strip()] = b.strip()
+        nome = campos.get('Package', '')
+        if not nome:
+            fim(False, erro='O pacote não tem nome.')
+        arqs = {correr(['dpkg', '--print-architecture']).stdout.strip(), 'all'}
+        arqs |= set(correr(['dpkg', '--print-foreign-architectures']).stdout.split())
+        if campos.get('Architecture') not in arqs:
+            fim(False, pacote=nome, erro='Este programa é para outro tipo de computador (%s).' % campos.get('Architecture'))
+        if nome in PROTEGIDOS or campos.get('Essential', '').lower() == 'yes' or campos.get('Priority') in ('required', 'important'):
+            fim(False, pacote=nome, erro='Este pacote mexe numa parte essencial do sistema. Por segurança não o instalo.')
+        # 3) simular primeiro: se for preciso remover algum programa, recusa
+        r = correr(['apt-get', '-s', '-q', 'install', deb], timeout=600)
+        if r.returncode != 0:
+            fim(False, pacote=nome, erro='Faltam dependências que não estão disponíveis.', detalhe=r.stdout[-800:] + r.stderr[-800:])
+        rem = [l.split()[1] for l in r.stdout.splitlines() if l.startswith('Remv ')]
+        if rem:
+            fim(False, pacote=nome, erro='Para instalar isto seria preciso remover: %s. Por segurança não o instalo.' % ', '.join(rem[:8]))
+        mexe = [l.split()[1] for l in r.stdout.splitlines() if l.startswith('Inst ')]
+        if any(p in PROTEGIDOS for p in mexe if p != nome):
+            fim(False, pacote=nome, erro='Este pacote obrigaria a trocar partes essenciais do sistema. Por segurança não o instalo.')
+        # 4) instalar
+        log('a instalar %s %s (%s)' % (nome, campos.get('Version', ''), origem))
+        r = correr(['apt-get', 'install', '-y', '-q', '-o', 'Dpkg::Options::=--force-confdef',
+                    '-o', 'Dpkg::Options::=--force-confold', deb], timeout=3600)
+        try:
+            with open(LOG, 'a', encoding='utf-8') as f:
+                f.write(r.stdout[-4000:] + r.stderr[-2000:] + '\n')
+        except OSError:
+            pass
+        if r.returncode != 0:
+            fim(False, pacote=nome, erro='A instalação falhou (veja %s).' % LOG)
+        lista = correr(['dpkg', '-L', nome]).stdout.splitlines()
+        apps = [p for p in lista if p.startswith('/usr/share/applications/') and p.endswith('.desktop')]
+        fim(True, pacote=nome, versao=campos.get('Version', ''), apps=apps)
+    finally:
+        shutil.rmtree(pasta, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    main()

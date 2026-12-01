@@ -1,0 +1,842 @@
+#!/usr/bin/python3
+"""CarinaeOS — instalar com dois cliques: Flathub, .flatpak, AppImage, .deb e programas soltos (.zip / pasta).
+
+  carinae-instalar FICHEIRO...     instala (e abre) o programa; aparece no lançador
+  carinae-instalar --testar        verifica se está tudo pronto neste PC
+
+Trabalha sem janelas: só um aviso discreto no início e no fim.
+Segurança:
+  * Flathub e AppImage instalam-se só para o seu utilizador (não mexem no sistema);
+  * um .deb mexe no sistema, por isso pede SEMPRE a senha de administrador (e a parte de
+    administrador recusa pacotes perigosos — ver /usr/local/libexec/carinaeos/instalar-deb);
+  * Flatpak de fora do Flathub (ou que acrescente um repositório novo) pede confirmação antes.
+Registo: ~/.cache/carinaeos/instalar.log
+"""
+import configparser, fcntl, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, time
+from urllib.parse import urlparse, unquote
+
+CASA = os.path.expanduser('~')
+LOG = os.path.join(CASA, '.cache/carinaeos/instalar.log')
+APPIMG = os.path.join(CASA, '.local/share/carinaeos/aplicativos')
+APPS = os.path.join(CASA, '.local/share/applications')
+AJUDANTE = '/usr/local/libexec/carinaeos/instalar-deb'
+FLATHUB = 'https://dl.flathub.org/repo/flathub.flatpakrepo'
+HOSTS_FLATHUB = {'dl.flathub.org', 'flathub.org'}
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, 'a', encoding='utf-8') as f:
+            f.write('%s %s\n' % (time.strftime('%F %T'), msg))
+    except OSError:
+        pass
+
+
+def correr(cmd, **kw):
+    kw.setdefault('capture_output', True); kw.setdefault('text', True)
+    try:
+        return subprocess.run(cmd, **kw)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(cmd, 127, '', str(e))
+
+
+_aviso_id = 0
+def avisar(titulo, texto='', icone='system-software-install', tempo=6000, substituir=True):
+    """Aviso discreto (as notificações do sistema)."""
+    global _aviso_id
+    r = correr(['gdbus', 'call', '--session', '--dest', 'org.freedesktop.Notifications',
+                '--object-path', '/org/freedesktop/Notifications', '--method', 'org.freedesktop.Notifications.Notify',
+                'Instalar', str(_aviso_id if substituir else 0), icone, titulo, texto, '[]', '{}', str(tempo)], timeout=5)
+    m = re.search(r'uint32 (\d+)', r.stdout or '')
+    if m:
+        _aviso_id = int(m.group(1))
+    elif r.returncode != 0:
+        correr(['notify-send', '-a', 'Instalar', '-i', icone, titulo, texto], timeout=5)
+
+
+def perguntar(titulo, texto, sim='Instalar'):
+    """Uma única pergunta, só quando há um risco real (fonte desconhecida)."""
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+    except ImportError:
+        return False                      # sem como perguntar: por segurança, não
+    app = QApplication.instance() or QApplication([])
+    caixa = QMessageBox()
+    caixa.setWindowTitle(titulo); caixa.setText(titulo); caixa.setInformativeText(texto)
+    caixa.setIcon(QMessageBox.Warning)
+    b_sim = caixa.addButton(sim, QMessageBox.AcceptRole)
+    caixa.addButton('Cancelar', QMessageBox.RejectRole)
+    caixa.exec()
+    return caixa.clickedButton() is b_sim
+
+
+def atualizar_lancador():
+    correr(['update-desktop-database', '-q', APPS], timeout=30)
+    for k in ('kbuildsycoca6', 'kbuildsycoca5'):
+        if shutil.which(k):
+            correr([k], timeout=60); break
+
+
+def abrir_desktop(caminho):
+    if caminho and os.path.isfile(caminho):
+        subprocess.Popen(['gio', 'launch', caminho], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+
+def ler_desktop(caminho):
+    c = configparser.RawConfigParser(strict=False, interpolation=None); c.optionxform = str
+    try:
+        c.read(caminho, encoding='utf-8')
+        return dict(c['Desktop Entry'])
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------- tipo do ficheiro
+def tipo(caminho):
+    n = caminho.lower()
+    if os.path.isdir(caminho):
+        return 'pasta' if principal_da_pasta(caminho) else None
+    try:
+        with open(caminho, 'rb') as f:
+            cab = f.read(64)
+    except OSError:
+        return None
+    if cab.startswith(b'!<arch>\ndebian-binary'):
+        return 'deb'
+    if cab[:4] == b'\x7fELF' and cab[8:11] in (b'AI\x02', b'AI\x01'):
+        return 'appimage'
+    if n.endswith('.appimage') and cab[:4] == b'\x7fELF':
+        return 'appimage'
+    if n.endswith('.flatpakref') or b'[Flatpak Ref]' in cab:
+        return 'flatpakref'
+    if n.endswith('.flatpakrepo') or b'[Flatpak Repo]' in cab:
+        return 'flatpakrepo'
+    if n.endswith('.flatpak'):
+        return 'flatpak'
+    if n.endswith('.deb'):
+        return 'deb'
+    if cab[:4] == b'\x7fELF' and cab[16] in (2, 3):      # executável (ou PIE) solto
+        return 'binario'
+    if n.endswith('.zip') and zip_com_programa(caminho):
+        return 'zip'
+    return None
+
+
+# ---------------------------------------------------------------- Flatpak
+def apps_flatpak():
+    r = correr(['flatpak', 'list', '--user', '--app', '--columns=application'], timeout=60)
+    return set(r.stdout.split()) if r.returncode == 0 else set()
+
+
+def garantir_flathub():
+    correr(['flatpak', 'remote-add', '--user', '--if-not-exists', 'flathub', FLATHUB], timeout=120)
+
+
+def desktop_flatpak(app_id):
+    for base in (os.path.join(CASA, '.local/share/flatpak/exports/share/applications'),
+                 '/var/lib/flatpak/exports/share/applications'):
+        p = os.path.join(base, app_id + '.desktop')
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def ligar_ao_lancador(desktop):
+    """Se a sessão não vê a pasta do Flatpak, põe uma ligação em ~/.local/share/applications."""
+    pasta = os.path.dirname(os.path.dirname(desktop))   # .../exports/share
+    dirs = os.environ.get('XDG_DATA_DIRS', '') + ':' + os.path.join(CASA, '.local/share')
+    if pasta not in dirs.split(':'):
+        os.makedirs(APPS, exist_ok=True)
+        dst = os.path.join(APPS, os.path.basename(desktop))
+        if not os.path.exists(dst):
+            os.symlink(desktop, dst)
+
+
+def instalar_flatpak(caminho, t):
+    if not shutil.which('flatpak'):
+        return False, 'O Flatpak não está instalado.', None
+    nome_ficheiro = os.path.basename(caminho)
+    if t == 'flatpakrepo':
+        c = configparser.RawConfigParser(strict=False, interpolation=None)
+        c.read(caminho, encoding='utf-8')
+        url = c.get('Flatpak Repo', 'Url', fallback='')
+        titulo = c.get('Flatpak Repo', 'Title', fallback=nome_ficheiro)
+        if urlparse(url).hostname not in HOSTS_FLATHUB and not perguntar(
+                'Acrescentar a loja "%s"?' % titulo,
+                'Isto acrescenta uma fonte de programas que não é o Flathub:\n%s\n\nSó continue se confia nela.' % url,
+                'Acrescentar'):
+            return False, 'Cancelado.', None
+        nome = re.sub(r'\.flatpakrepo$', '', nome_ficheiro, flags=re.I)
+        r = correr(['flatpak', 'remote-add', '--user', '--if-not-exists', '--from', nome, caminho], timeout=300)
+        return r.returncode == 0, (r.stderr.strip()[-300:] or 'Loja acrescentada.'), None
+    garantir_flathub()
+    if t == 'flatpakref':
+        c = configparser.RawConfigParser(strict=False, interpolation=None)
+        c.read(caminho, encoding='utf-8')
+        url = c.get('Flatpak Ref', 'Url', fallback='')
+        rt = c.get('Flatpak Ref', 'RuntimeRepo', fallback='')
+        titulo = c.get('Flatpak Ref', 'Title', fallback='') or c.get('Flatpak Ref', 'Name', fallback=nome_ficheiro)
+        fora = [u for u in (url, rt) if u and urlparse(u).hostname not in HOSTS_FLATHUB]
+        if fora and not perguntar('Instalar "%s"?' % titulo,
+                                  'Este programa não vem do Flathub:\n%s\n\nCorre isolado (Flatpak), mas só continue se confia na origem.' % '\n'.join(fora)):
+            return False, 'Cancelado.', None
+        cmd = ['flatpak', 'install', '--user', '-y', '--noninteractive', '--from', caminho]
+    else:
+        if not perguntar('Instalar "%s"?' % nome_ficheiro,
+                         'É um pacote Flatpak descarregado à parte (não vem do Flathub).\nCorre isolado, mas só continue se confia na origem.'):
+            return False, 'Cancelado.', None
+        cmd = ['flatpak', 'install', '--user', '-y', '--noninteractive', '--bundle', caminho]
+    antes = apps_flatpak()
+    r = correr(cmd, timeout=3600)
+    log(' '.join(cmd) + '\n' + (r.stdout or '')[-2000:] + (r.stderr or '')[-1000:])
+    novos = sorted(apps_flatpak() - antes)
+    if r.returncode != 0 and not novos:
+        erro = (r.stderr or r.stdout or '').strip().splitlines()
+        return False, (erro[-1] if erro else 'A instalação falhou.'), None
+    app = novos[0] if novos else None
+    d = desktop_flatpak(app) if app else None
+    if d:
+        ligar_ao_lancador(d)
+    nome = ler_desktop(d).get('Name', app) if d else (app or nome_ficheiro)
+    return True, nome, d
+
+
+# ---------------------------------------------------------------- AppImage
+def fim_do_elf(caminho):
+    with open(caminho, 'rb') as f:
+        h = f.read(64)
+    if h[4] == 2:   # 64 bits
+        shoff = struct.unpack_from('<Q', h, 0x28)[0]; shentsize, shnum = struct.unpack_from('<HH', h, 0x3A)
+    else:
+        shoff = struct.unpack_from('<I', h, 0x20)[0]; shentsize, shnum = struct.unpack_from('<HH', h, 0x2E)
+    return shoff + shentsize * shnum
+
+
+def extrair_appimage(caminho, destino):
+    """Tira o .desktop e o ícone de DENTRO do AppImage sem o executar (lê o squashfs).
+    Os da raiz costumam ser ligações para usr/share/...: segue-as (só dentro da imagem)."""
+    if not shutil.which('unsquashfs'):
+        return False
+    off = str(fim_do_elf(caminho))
+    def tirar(*padroes):
+        correr(['unsquashfs', '-no-progress', '-q', '-o', off, '-d', destino, '-f', caminho] + list(padroes), timeout=120)
+    tirar('*.desktop', '.DirIcon', '*.png', '*.svg', '*.xpm')
+    if not os.path.isdir(destino):
+        return False
+    for _ in range(3):
+        faltam = []
+        for raiz_, _d, fs in os.walk(destino):
+            for f in fs:
+                p = os.path.join(raiz_, f)
+                if os.path.islink(p):
+                    alvo = os.readlink(p)
+                    rel = os.path.normpath(alvo.lstrip('/') if alvo.startswith('/') else
+                                           os.path.join(os.path.relpath(raiz_, destino), alvo))
+                    if not rel.startswith('..') and not os.path.exists(os.path.join(destino, rel)):
+                        faltam.append(rel)
+        if not faltam:
+            break
+        tirar(*faltam)
+    return True
+
+
+def real(p, raiz):
+    """O ficheiro verdadeiro por trás de uma ligação, sem sair da imagem."""
+    try:
+        r = os.path.realpath(p)
+    except OSError:
+        return None
+    return r if r.startswith(os.path.realpath(raiz) + os.sep) and os.path.isfile(r) else None
+
+
+SO_X11_NOMES = re.compile(r'elegoo|orca.?slicer|bambu.?studio|prusa.?slicer|super.?slicer|creality.?print|anycubic.?slicer|snapmaker.?orca', re.I)
+
+
+def instalar_appimage(caminho):
+    os.makedirs(APPIMG, exist_ok=True); os.makedirs(APPS, exist_ok=True)
+    base = os.path.basename(caminho)
+    destino = os.path.join(APPIMG, base)
+    if os.path.abspath(caminho) != os.path.abspath(destino):
+        if os.path.exists(destino):
+            os.remove(destino)
+        shutil.move(caminho, destino)
+    os.chmod(destino, 0o755)
+    codigo = hashlib.sha1(destino.encode()).hexdigest()[:10]
+    tmp = tempfile.mkdtemp(prefix='carinae-appimage-')
+    entrada, icone = {}, 'application-x-executable'
+    try:
+        if extrair_appimage(destino, os.path.join(tmp, 'x')):
+            raiz = os.path.join(tmp, 'x')
+            ds = [f for f in os.listdir(raiz) if f.endswith('.desktop')]
+            if ds:
+                dr = real(os.path.join(raiz, ds[0]), raiz)
+                entrada = ler_desktop(dr) if dr else {}
+            nome_ic = entrada.get('Icon', '')
+            cands = [os.path.join(raiz, nome_ic + e) for e in ('.png', '.svg', '.xpm')] + [os.path.join(raiz, '.DirIcon')]
+            for c0 in cands:
+                c = real(c0, raiz)
+                if c:
+                    pasta_ic = os.path.join(APPIMG, 'icones'); os.makedirs(pasta_ic, exist_ok=True)
+                    ext = os.path.splitext(c)[1] if os.path.splitext(c)[1] in ('.png', '.svg', '.xpm') else '.png'
+                    icone = os.path.join(pasta_ic, codigo + ext)
+                    shutil.copyfile(c, icone)
+                    break
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    nome = entrada.get('Name') or re.sub(r'[-_. ]?(x86_64|amd64|linux|\d+(\.\d+)+).*$', '', os.path.splitext(base)[0], flags=re.I) or base
+    exe = entrada.get('Exec', '')
+    resto = ' '.join(t for t in exe.split()[1:] if t.startswith('%'))
+    # programas de fatiar (wxWidgets + OpenGL) congelam no Wayland nativo: abrem por X11 (Xwayland)
+    x11 = bool(SO_X11_NOMES.search(nome + ' ' + base))
+    linhas = ['[Desktop Entry]', 'Type=Application', 'Name=%s' % nome,
+              ('Exec=env WEBKIT_DISABLE_DMABUF_RENDERER=1 /usr/local/bin/carinae-x11 "%s" %s' if x11 else 'Exec="%s" %s') % (destino, resto or '%U'), 'Icon=%s' % icone,
+              'Categories=%s' % (entrada.get('Categories') or 'Utility;'),
+              'Terminal=%s' % ('true' if entrada.get('Terminal', '').lower() == 'true' else 'false'),
+              'X-CarinaeOS-AppImage=%s' % destino]
+    for k in ('Comment', 'GenericName', 'Keywords', 'MimeType', 'StartupWMClass'):
+        if entrada.get(k):
+            linhas.append('%s=%s' % (k, entrada[k]))
+    d = os.path.join(APPS, 'carinae-appimage-%s.desktop' % codigo)
+    with open(d, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(linhas) + '\n')
+    return True, nome, d
+
+
+
+# ---------------------------------------------------------------- programa solto (binário, pasta ou .zip)
+LIMITE_ZIP = 3 * 1024 ** 3
+
+
+def e_elf_exec(p):
+    try:
+        with open(p, 'rb') as f:
+            h = f.read(20)
+    except OSError:
+        return False
+    return h[:4] == b'\x7fELF' and h[16] in (2, 3) and h[8:11] not in (b'AI\x02', b'AI\x01') \
+        and not os.path.basename(p).startswith('lib') and '.so' not in os.path.basename(p)
+
+
+def principal_da_pasta(pasta):
+    """O executável principal de uma pasta: o maior ELF executável (até 2 níveis)."""
+    melhor = None
+    for raiz, dirs, fs in os.walk(pasta):
+        if raiz[len(pasta):].count(os.sep) > 2:
+            dirs[:] = []; continue
+        for f in fs:
+            p = os.path.join(raiz, f)
+            if not os.path.islink(p) and e_elf_exec(p):
+                t = os.path.getsize(p)
+                if not melhor or t > melhor[0]:
+                    melhor = (t, p)
+    return melhor[1] if melhor else None
+
+
+def zip_com_programa(caminho):
+    import zipfile
+    try:
+        with zipfile.ZipFile(caminho) as z:
+            for i in z.infolist()[:5000]:
+                if i.is_dir() or i.file_size < 1024:
+                    continue
+                with z.open(i) as f:
+                    h = f.read(20)
+                if h[:4] == b'\x7fELF' and h[16] in (2, 3):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def extrair_zip(caminho, destino):
+    """Extrai sem deixar sair da pasta (nada de ../ nem caminhos absolutos) e com limite de tamanho."""
+    import zipfile
+    total = 0
+    with zipfile.ZipFile(caminho) as z:
+        infos = z.infolist()
+        if len(infos) > 20000:
+            raise ValueError('o .zip tem ficheiros demais')
+        for i in infos:
+            total += i.file_size
+            if total > LIMITE_ZIP:
+                raise ValueError('o .zip é grande demais')
+            alvo = os.path.realpath(os.path.join(destino, i.filename))
+            if not alvo.startswith(os.path.realpath(destino) + os.sep):
+                raise ValueError('o .zip tem caminhos perigosos')
+            if (i.external_attr >> 16) & 0o170000 == 0o120000:
+                continue                                    # ligações simbólicas: ignoradas
+            if i.is_dir():
+                os.makedirs(alvo, exist_ok=True); continue
+            os.makedirs(os.path.dirname(alvo), exist_ok=True)
+            with z.open(i) as src, open(alvo, 'wb') as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            modo = (i.external_attr >> 16) & 0o777
+            if modo:
+                os.chmod(alvo, modo & 0o755)
+    # um .zip que é só uma pasta: entra nela
+    itens = [x for x in os.listdir(destino) if not x.startswith('__MACOSX')]
+    if len(itens) == 1 and os.path.isdir(os.path.join(destino, itens[0])):
+        return os.path.join(destino, itens[0])
+    return destino
+
+
+def bibliotecas_pedidas(binario):
+    """Lê as bibliotecas que o programa pede (DT_NEEDED) sem o executar."""
+    with open(binario, 'rb') as f:
+        d = f.read()
+    if d[4] != 2:
+        return []
+    phoff = struct.unpack_from('<Q', d, 0x20)[0]; phsz, phn = struct.unpack_from('<HH', d, 0x36)
+    loads, dyn = [], None
+    for k in range(phn):
+        o = phoff + k * phsz
+        tp, _fl, off, va, _pa, fsz = struct.unpack_from('<IIQQQQ', d, o)
+        if tp == 1: loads.append((va, off, fsz))
+        if tp == 2: dyn = (off, fsz)
+    if not dyn:
+        return []
+    def v2o(va):
+        for a, off, sz in loads:
+            if a <= va < a + sz: return va - a + off
+        return None
+    need, strtab = [], None
+    for k in range(dyn[1] // 16):
+        tag, val = struct.unpack_from('<qQ', d, dyn[0] + k * 16)
+        if tag == 0: break
+        if tag == 1: need.append(val)
+        if tag == 5: strtab = v2o(val)
+    if strtab is None:
+        return []
+    out = []
+    for n in need:
+        e = d.index(b'\0', strtab + n); out.append(d[strtab + n:e].decode('ascii', 'replace'))
+    return out
+
+
+ESPECIAIS = {'libz.so.1': ['zlib1g'], 'libfuse.so.2': ['libfuse2t64', 'libfuse2'], 'libGL.so.1': ['libgl1'],
+             'libEGL.so.1': ['libegl1'], 'libGLX.so.0': ['libglx0'], 'libOpenGL.so.0': ['libopengl0'],
+             'libX11-xcb.so.1': ['libx11-xcb1'], 'libX11.so.6': ['libx11-6'], 'libstdc++.so.6': ['libstdc++6'],
+             'libgcc_s.so.1': ['libgcc-s1'], 'libasound.so.2': ['libasound2t64', 'libasound2']}
+
+
+def pacotes_para(libs):
+    """Os pacotes Debian que trazem as bibliotecas que faltam (só nomes 'lib…' dos repositórios oficiais)."""
+    r = correr(['/sbin/ldconfig', '-p'])
+    tem = {l.split()[0] for l in (r.stdout or '').splitlines()[1:] if l.strip()}
+    falta = [l for l in libs if l not in tem and not l.startswith(('ld-linux', 'libc.so', 'libm.so', 'libdl.so', 'libpthread.so', 'librt.so'))]
+    pac, sem = [], []
+    for l in falta:
+        m = re.match(r'(lib[\w+.-]*?)\.so\.([\d.]+)$', l)
+        cands = list(ESPECIAIS.get(l, []))
+        if m:
+            base, ver = m.group(1).lower(), m.group(2).split('.')[0]
+            nome = base + ('-' + ver if base[-1].isdigit() else ver)
+            cands += [nome + 't64', nome]
+        achou = None
+        for c in cands:
+            q = correr(['apt-cache', 'policy', c])
+            if 'Candidate:' in (q.stdout or '') and 'Candidate: (none)' not in q.stdout:
+                achou = c; break
+        (pac if achou else sem).append(achou or l)
+    return falta, sorted(set(pac)), sem
+
+
+def instalar_programa(caminho, t):
+    os.makedirs(APPIMG, exist_ok=True); os.makedirs(APPS, exist_ok=True)
+    tmp = None
+    try:
+        if t == 'zip':
+            tmp = tempfile.mkdtemp(prefix='carinae-zip-', dir=APPIMG)
+            pasta = extrair_zip(caminho, tmp)
+            nome_base = re.sub(r'\.zip$', '', os.path.basename(caminho), flags=re.I)
+        elif t == 'pasta':
+            pasta, nome_base = caminho, os.path.basename(caminho.rstrip('/'))
+        else:
+            sup = os.path.dirname(os.path.abspath(caminho))
+            soltos = sup in (os.path.join(CASA, d) for d in ('Downloads', 'Transferências', 'Transferencias', 'Desktop', 'Área de Trabalho'))
+            pasta = None if soltos else sup
+            nome_base = os.path.basename(caminho) if soltos else os.path.basename(sup)
+        nome_limpo = re.sub(r'[-_ .]?(linux|x86[-_]?64|amd64|x64|64bit|portable)\b.*$', '', nome_base, flags=re.I) or nome_base
+        destino = os.path.join(APPIMG, re.sub(r'[^\w.+-]', '_', nome_limpo))
+        if pasta is None:                                   # um binário solto em Transferências
+            os.makedirs(destino, exist_ok=True)
+            exe = os.path.join(destino, os.path.basename(caminho))
+            if os.path.abspath(caminho) != exe:
+                shutil.move(caminho, exe)
+        else:
+            if os.path.abspath(pasta) != os.path.abspath(destino):
+                if os.path.exists(destino):
+                    shutil.rmtree(destino)
+                if t == 'zip':
+                    shutil.move(pasta, destino)
+                else:
+                    shutil.move(pasta, destino)
+            exe = principal_da_pasta(destino)
+        if not exe:
+            return False, 'Não encontrei o programa dentro.', None
+        os.chmod(exe, 0o755)
+        # bibliotecas que faltam: pede a senha uma vez para as trazer dos repositórios oficiais
+        libs = bibliotecas_pedidas(exe)
+        so_x11 = any(l.startswith(('libxcb', 'libX11')) for l in libs) and not any(l.startswith('libwayland-client') for l in libs)
+        falta, pac, sem = pacotes_para(libs)
+        log('programa %s: faltam %s -> pacotes %s, sem pacote %s' % (exe, falta, pac, sem))
+        if pac:
+            avisar('A preparar %s…' % nome_limpo, 'Faltam peças do sistema — vai pedir a senha de administrador', tempo=0)
+            r = correr(['pkexec', AJUDANTE, '--bibliotecas'] + pac, timeout=1800)
+            res = {}
+            for linha in (r.stdout or '').splitlines():
+                if linha.startswith('RESULTADO '): res = json.loads(linha[10:])
+            if not res.get('ok'):
+                return False, res.get('erro') or 'Não consegui instalar as peças que faltam (%s).' % ', '.join(pac), None
+        if sem:
+            log('aviso: sem pacote para %s' % sem)
+        # ícone: o que tiver o nome do programa, senão o maior .png/.svg da pasta
+        icone, melhor = 'application-x-executable', None
+        chave = os.path.basename(exe).lower()
+        for raiz, _d, fs in os.walk(os.path.dirname(exe)):
+            for f in fs:
+                if f.lower().endswith(('.png', '.svg')):
+                    p = os.path.join(raiz, f)
+                    pont = ((2 if chave in f.lower() else 0) + (1 if 'icon' in p.lower() or 'logo' in p.lower() else 0),
+                            os.path.getsize(p))
+                    if melhor is None or pont > melhor[0]:
+                        melhor = (pont, p)
+        if melhor:
+            icone = melhor[1]
+        nome = os.path.basename(exe) if os.path.basename(exe)[:1].isupper() else nome_limpo
+        codigo = hashlib.sha1(exe.encode()).hexdigest()[:10]
+        d = os.path.join(APPS, 'carinae-programa-%s.desktop' % codigo)
+        with open(d, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(['[Desktop Entry]', 'Type=Application', 'Name=%s' % nome,
+                               ('Exec=/usr/local/bin/carinae-x11 "%s"' if so_x11 else 'Exec="%s"') % exe, 'Path=%s' % os.path.dirname(exe), 'Icon=%s' % icone,
+                               'Categories=Utility;', 'Terminal=false', 'X-CarinaeOS-Programa=%s' % exe]) + '\n')
+        msg = nome + (' (faltam: %s)' % ', '.join(sem) if sem else '')
+        return True, msg, d
+    finally:
+        if tmp and os.path.isdir(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- .deb
+def instalar_deb(caminho):
+    if not os.path.isfile(AJUDANTE):
+        return False, 'Falta a parte de administrador do instalador.', None
+    if not shutil.which('pkexec'):
+        return False, 'Falta o pkexec (pedir a senha).', None
+    r = correr(['pkexec', AJUDANTE, os.path.realpath(caminho)], timeout=3700)
+    res = {}
+    for linha in (r.stdout or '').splitlines():
+        if linha.startswith('RESULTADO '):
+            res = json.loads(linha[10:])
+    if r.returncode in (126, 127) and not res:
+        return False, 'Cancelado (a senha não foi confirmada).', None
+    if not res.get('ok'):
+        return False, res.get('erro') or 'A instalação falhou.', None
+    apps = [a for a in res.get('apps', []) if ler_desktop(a).get('NoDisplay', 'false').lower() != 'true']
+    nome = ler_desktop(apps[0]).get('Name', res.get('pacote')) if apps else res.get('pacote')
+    return True, nome, (apps[0] if apps else None)
+
+
+
+# ---------------------------------------------------------------- vindos da loja (Órbita)
+LOJA = False          # --loja: sem avisos próprios (a Órbita mostra o progresso) e escreve RESULTADO {json}
+
+
+def resultado(ok, **k):
+    k['ok'] = ok
+    if LOJA:
+        print('RESULTADO ' + json.dumps(k, ensure_ascii=False), flush=True)
+
+
+def loja_apt(pacote):
+    r = correr(['pkexec', AJUDANTE, '--repo', pacote], timeout=3700)
+    res = {}
+    for linha in (r.stdout or '').splitlines():
+        if linha.startswith('RESULTADO '):
+            res = json.loads(linha[10:])
+    if r.returncode in (126, 127) and not res:
+        return False, 'Cancelado (a senha não foi confirmada).', None
+    if not res.get('ok'):
+        return False, res.get('erro') or 'A instalação falhou.', None
+    apps = [a for a in res.get('apps', []) if ler_desktop(a).get('NoDisplay', 'false').lower() != 'true']
+    return True, (ler_desktop(apps[0]).get('Name') if apps else pacote), (apps[0] if apps else None)
+
+
+ARQ_MAL = re.compile(r'(aarch64|arm64|armhf|armv7|arm32|i386|i686|x86[-_]?32|ppc64|riscv)', re.I)
+
+
+def escolher_asset(assets):
+    ai = [a for a in assets if a.get('name', '').lower().endswith('.appimage') and not ARQ_MAL.search(a['name'])]
+    bons = [a for a in ai if re.search(r'(x86[-_]?64|amd64|x64)', a['name'], re.I)]
+    return (bons or ai or [None])[0]
+
+
+def assets_pela_pagina(repo):
+    """Plano B sem a API do GitHub: a página 'latest' redireciona para a versão; a lista de ficheiros
+    dessa versão vem de /releases/expanded_assets/<versão>."""
+    import urllib.request
+    try:
+        r = urllib.request.urlopen(urllib.request.Request('https://github.com/%s/releases/latest' % repo,
+                                                          headers={'User-Agent': 'CarinaeOS-Orbita'}), timeout=30)
+        tag = r.geturl().rstrip('/').split('/releases/tag/')[-1]
+        if not tag or '/' in tag:
+            return None
+        html = urllib.request.urlopen(urllib.request.Request(
+            'https://github.com/%s/releases/expanded_assets/%s' % (repo, tag),
+            headers={'User-Agent': 'CarinaeOS-Orbita'}), timeout=30).read().decode('utf-8', 'replace')
+    except Exception:
+        return None
+    nomes = re.findall(r'href="(/%s/releases/download/[^"]+?\.AppImage)"' % re.escape(repo), html, re.I)
+    assets = [dict(name=n.rsplit('/', 1)[-1], browser_download_url='https://github.com' + n, size=0) for n in nomes]
+    return escolher_asset(assets) or False
+
+
+def loja_appimage(repo):
+    """Descarrega o AppImage mais recente de um projeto do GitHub e instala-o (sem o executar antes)."""
+    import urllib.request
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo or ''):
+        return False, 'Projeto inválido.', None
+    cab = {'User-Agent': 'CarinaeOS-Orbita', 'Accept': 'application/vnd.github+json'}
+    try:
+        rel = json.loads(urllib.request.urlopen(urllib.request.Request(
+            'https://api.github.com/repos/%s/releases/latest' % repo, headers=cab), timeout=30).read())
+        asset = escolher_asset(rel.get('assets', []))
+        if not asset:
+            todas = json.loads(urllib.request.urlopen(urllib.request.Request(
+                'https://api.github.com/repos/%s/releases?per_page=10' % repo, headers=cab), timeout=30).read())
+            for r_ in todas:
+                asset = escolher_asset(r_.get('assets', []))
+                if asset:
+                    break
+    except Exception as e:
+        asset = assets_pela_pagina(repo)            # sem API (limite de pedidos): lê a página pública
+        if asset is None:
+            return False, 'Não consegui falar com o GitHub (%s).' % e, None
+    if not asset:
+        return False, 'Este projeto não tem um AppImage para este computador.', None
+    url = asset.get('browser_download_url', '')
+    if not url.startswith('https://github.com/'):
+        return False, 'Endereço de descarga inesperado — por segurança não descarrego.', None
+    if asset.get('size', 0) > 4 * 1024 ** 3:
+        return False, 'O ficheiro é grande demais.', None
+    pasta = os.path.join(CASA, '.cache/carinaeos/orbita/descargas')
+    os.makedirs(pasta, exist_ok=True)
+    nome = re.sub(r'[^\w.+-]', '_', asset['name'])
+    destino = os.path.join(pasta, nome)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'CarinaeOS-Orbita'}), timeout=60) as r, \
+                open(destino + '.parte', 'wb') as f:
+            total, feito, ultimo = int(r.headers.get('Content-Length') or asset.get('size') or 0), 0, -1
+            while True:
+                b = r.read(1024 * 256)
+                if not b:
+                    break
+                f.write(b); feito += len(b)
+                if feito > 4 * 1024 ** 3:
+                    raise ValueError('grande demais')
+                pc = int(feito * 100 / total) if total else 0
+                if LOJA and pc != ultimo:
+                    print('PROGRESSO %d %d' % (pc, feito), flush=True); ultimo = pc
+        os.replace(destino + '.parte', destino)
+    except Exception as e:
+        try: os.remove(destino + '.parte')
+        except OSError: pass
+        return False, 'A descarga falhou (%s).' % e, None
+    if tipo(destino) != 'appimage':
+        os.remove(destino)
+        return False, 'O ficheiro descarregado não é um AppImage válido.', None
+    return instalar_appimage(destino)
+
+
+SITES_DIR = os.path.join(CASA, '.local/share/carinaeos/sites')
+
+
+def navegador_app(url):
+    """O comando que abre um site numa janela própria (modo aplicação), com o navegador que houver."""
+    # aspas duplas: no Exec dos .desktop as plicas (') não contam como aspas; o lançador passava-as ao Chrome
+    # dentro do endereço e ele abria só a página inicial (o endereço já foi validado: sem " ` $ \\ nem espaços)
+    q = '"%s"' % url
+    fl = correr(['flatpak', 'list', '--app', '--columns=application'], timeout=30).stdout.split()
+    for app_id, cmd in (('com.google.Chrome', '/app/bin/chrome'), ('org.chromium.Chromium', 'chromium'),
+                        ('com.brave.Browser', 'brave'), ('com.microsoft.Edge', 'microsoft-edge')):
+        if app_id in fl:
+            return "flatpak run --command=%s %s --app=%s" % (cmd, app_id, q)
+    for b in ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'brave-browser', 'microsoft-edge', 'vivaldi'):
+        if shutil.which(b):
+            return '%s --app=%s' % (b, q)
+    for b in ('firefox', 'firefox-esr'):
+        if shutil.which(b):
+            return '%s --new-window %s' % (b, q)
+    if 'org.mozilla.firefox' in fl:
+        return 'flatpak run org.mozilla.firefox --new-window %s' % q
+    return 'xdg-open %s' % q
+
+
+def loja_site(url, nome='', icone_url='', ident=''):
+    """Um site oficial como aplicativo: uma janela própria, com o ícone no lançador. Não instala nada no sistema."""
+    import urllib.request
+    from urllib.parse import urlparse
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~:/?#\[\]@!&()*+,;=%-]*)?", url or ''):
+        return False, 'Endereço inválido (só https, sem caracteres especiais).', None
+    host = urlparse(url).hostname
+    ident = re.sub(r'[^a-z0-9-]', '', (ident or host).lower().replace('site.', '').replace('.', '-'))[:60] or 'site'
+    nome = re.sub(r'[\r\n]', ' ', nome or host)[:80]
+    os.makedirs(SITES_DIR, exist_ok=True); os.makedirs(APPS, exist_ok=True)
+    icone = 'internet-web-browser'
+    if icone_url.startswith('https://'):
+        try:
+            dados = urllib.request.urlopen(urllib.request.Request(icone_url, headers={'User-Agent': 'CarinaeOS-Orbita'}),
+                                           timeout=20).read(2 * 1024 * 1024)
+            if dados[:8] == b'\x89PNG\r\n\x1a\n':
+                icone = os.path.join(SITES_DIR, ident + '.png')
+                with open(icone, 'wb') as f:
+                    f.write(dados)
+        except Exception as e:
+            log('ícone do site %s: %s' % (host, e))
+    d = os.path.join(APPS, 'carinae-site-%s.desktop' % ident)
+    with open(d, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(['[Desktop Entry]', 'Type=Application', 'Name=%s' % nome,
+                           'Comment=%s, numa janela própria' % host, 'Exec=%s' % navegador_app(url).replace('%', '%%'),
+                           'Icon=%s' % icone, 'Categories=Network;WebBrowser;', 'Terminal=false',
+                           'X-CarinaeOS-Site=%s' % url]) + '\n')
+    return True, nome, d
+
+
+def loja_remover_appimage(desktop):
+    d = os.path.realpath(desktop)
+    if not (d.startswith(os.path.realpath(APPS) + os.sep) and os.path.basename(d).startswith(('carinae-appimage-', 'carinae-programa-', 'carinae-site-'))):
+        return False, 'Não fui eu que instalei este programa.', None
+    e = ler_desktop(d)
+    alvo = e.get('X-CarinaeOS-AppImage') or e.get('X-CarinaeOS-Programa') or ''
+    base = os.path.realpath(APPIMG) + os.sep
+    if alvo and os.path.realpath(alvo).startswith(base):
+        if e.get('X-CarinaeOS-Programa'):
+            p = os.path.dirname(os.path.realpath(alvo))
+            if p != os.path.realpath(APPIMG):
+                shutil.rmtree(p, ignore_errors=True)
+        else:
+            try: os.remove(alvo)
+            except OSError: pass
+    ic = e.get('Icon', '')
+    if ic.startswith(base) or ic.startswith(os.path.realpath(SITES_DIR) + os.sep):
+        try: os.remove(ic)
+        except OSError: pass
+    os.remove(d)
+    return True, e.get('Name', ''), None
+
+
+def loja_remover_deb(pacote):
+    r = correr(['pkexec', AJUDANTE, '--remover', pacote], timeout=1900)
+    res = {}
+    for linha in (r.stdout or '').splitlines():
+        if linha.startswith('RESULTADO '):
+            res = json.loads(linha[10:])
+    if r.returncode in (126, 127) and not res:
+        return False, 'Cancelado (a senha não foi confirmada).', None
+    return bool(res.get('ok')), (res.get('erro') or pacote), None
+
+
+# ---------------------------------------------------------------- principal
+def caminho_de(arg):
+    if arg.startswith('file://'):
+        return unquote(urlparse(arg).path)
+    return arg
+
+
+def instalar(caminho):
+    t = tipo(caminho)
+    if t is None:
+        avisar('Não sei instalar este ficheiro', os.path.basename(caminho), 'dialog-warning')
+        return 2
+    trava = open(os.path.join(tempfile.gettempdir(), 'carinae-instalar-%s.lock' % hashlib.sha1(caminho.encode()).hexdigest()[:12]), 'w')
+    try:
+        fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0                                # já está a ser instalado (dois cliques a mais)
+    nome_f = os.path.basename(caminho)
+    avisar('A instalar…', nome_f + (' — vai pedir a senha de administrador' if t == 'deb' else ''), tempo=0)
+    log('pedido: %s (%s)' % (caminho, t))
+    try:
+        if t == 'deb':
+            ok, msg, desk = instalar_deb(caminho)
+        elif t == 'appimage':
+            ok, msg, desk = instalar_appimage(caminho)
+        elif t in ('binario', 'pasta', 'zip'):
+            ok, msg, desk = instalar_programa(caminho, t)
+        else:
+            ok, msg, desk = instalar_flatpak(caminho, t)
+    except Exception as e:
+        ok, msg, desk = False, 'Erro inesperado: %s' % e, None
+    log(('OK ' if ok else 'FALHOU ') + str(msg))
+    if ok:
+        atualizar_lancador()
+        avisar('Instalado: %s' % msg, 'Já está no lançador.' if desk else '', 'emblem-ok-symbolic')
+        abrir_desktop(desk)
+        return 0
+    avisar('Não foi instalado', msg, 'dialog-warning', tempo=10000)
+    return 1
+
+
+def testar():
+    linhas = []
+    def v(nome, ok, extra=''):
+        linhas.append('%-34s %s %s' % (nome, 'ok' if ok else 'FALTA', extra))
+    v('flatpak', bool(shutil.which('flatpak')))
+    v('unsquashfs (ícones dos AppImage)', bool(shutil.which('unsquashfs')))
+    v('libfuse2 (para os AppImage abrirem)', any(os.path.exists(p) for p in (
+        '/usr/lib/x86_64-linux-gnu/libfuse.so.2', '/lib/x86_64-linux-gnu/libfuse.so.2')))
+    v('pkexec', bool(shutil.which('pkexec')))
+    v('parte de administrador', os.path.isfile(AJUDANTE))
+    v('regra de senha (polkit)', os.path.isfile('/usr/share/polkit-1/actions/org.carinaeos.instalar.policy'))
+    v('agente de senha a correr', correr(['pgrep', '-u', str(os.getuid()), '-f', 'carinae-senha|polkit.*agent']).returncode == 0)
+    v('gio (abrir no fim)', bool(shutil.which('gio')))
+    for mt in ('application/vnd.debian.binary-package', 'application/vnd.flatpak.ref', 'application/vnd.appimage'):
+        r = correr(['xdg-mime', 'query', 'default', mt])
+        v('2 cliques: ' + mt.split('/')[1], 'carinaeos-instalar' in (r.stdout or ''), (r.stdout or '').strip())
+    print('\n'.join(linhas))
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__); return 0
+    if a[0] == '--testar':
+        testar(); return 0
+    global LOJA
+    if '--loja' in a:
+        LOJA = True; a = [x for x in a if x != '--loja']
+    acoes = {'--apt': loja_apt, '--appimage-github': loja_appimage, '--site': loja_site,
+             '--remover-deb': loja_remover_deb, '--remover-appimage': loja_remover_appimage, '--remover-atalho': loja_remover_appimage}
+    if a and a[0] in acoes and len(a) >= 2:
+        try:
+            ok, msg, desk = acoes[a[0]](*a[1:5]) if a[0] == '--site' else acoes[a[0]](a[1])
+        except Exception as e:
+            ok, msg, desk = False, 'Erro inesperado: %s' % e, None
+        log('%s %s: %s %s' % (a[0], a[1], 'OK' if ok else 'FALHOU', msg))
+        if ok and not a[0].startswith('--remover'):
+            atualizar_lancador()
+        elif ok:
+            atualizar_lancador()
+        resultado(ok, mensagem=msg, desktop=desk or '')
+        if not LOJA:
+            avisar(('Pronto: %s' % msg) if ok else 'Não foi possível', '' if ok else msg,
+                   'emblem-ok-symbolic' if ok else 'dialog-warning')
+        return 0 if ok else 1
+    if a[0] == '--so-x11':                         # o programa só sabe X11?
+        try:
+            l = bibliotecas_pedidas(a[1])
+        except Exception:
+            return 1
+        return 0 if any(x.startswith(('libxcb', 'libX11')) for x in l) and not any(x.startswith('libwayland-client') for x in l) else 1
+    if a[0] == '--e-programa':                     # para o xdg-open: é um programa solto (ou .zip com um)?
+        return 0 if len(a) > 1 and tipo(caminho_de(a[1])) in ('binario', 'zip') else 1
+    rc = 0
+    for arg in a:
+        rc |= instalar(caminho_de(arg))
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())
